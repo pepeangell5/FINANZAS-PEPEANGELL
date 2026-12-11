@@ -1,5 +1,4 @@
 import { FormEvent, useEffect, useState } from "react";
-import { CreditCard } from "lucide-react";
 import { supabase } from "@/lib/supabase/client";
 
 type CardCutoff = {
@@ -8,11 +7,47 @@ type CardCutoff = {
   cutoff_day: number;
 };
 
+type CategoryColor = {
+  name: string;
+  color: string;
+};
+
 const cutoffColumns = "id, name, cutoff_day";
 const fieldClass =
   "h-10 w-full rounded-lg border border-white/10 bg-black/35 px-3 text-sm text-white";
 
-export function CardCutoffs() {
+function normalizeCardName(name: string) {
+  return name
+    .normalize("NFD")
+    .replace(/\p{M}/gu, "")
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim();
+}
+
+function cardNameWithoutSuffix(name: string) {
+  return name.replace(/(?: (?:credito|debito|card|plan|fisica|virtual))+$/u, "");
+}
+
+function getCardColors(name: string, categories: CategoryColor[]) {
+  const normalized = normalizeCardName(name);
+  const baseName = cardNameWithoutSuffix(normalized);
+  const exact = categories.find((category) => normalizeCardName(category.name) === normalized);
+  const matches = exact
+    ? [exact]
+    : categories.filter(
+        (category) => cardNameWithoutSuffix(normalizeCardName(category.name)) === baseName,
+      );
+
+  const colors = new Map<string, CategoryColor>();
+  for (const category of matches) {
+    if (category.color) colors.set(category.color.toLowerCase(), category);
+  }
+
+  return colors.size ? [...colors.values()] : [{ name, color: "#059669" }];
+}
+
+export function CardCutoffs({ categories }: { categories: CategoryColor[] }) {
   const [cards, setCards] = useState<CardCutoff[] | null>(null);
   const [loadError, setLoadError] = useState(false);
   const [cardId, setCardId] = useState("");
@@ -116,8 +151,17 @@ export function CardCutoffs() {
       ) : (
         <ul className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
           {cutoffs.map((card) => (
-            <li key={card.id} className="flex items-start gap-3 rounded-2xl border border-white/10 bg-black/20 p-4">
-              <CreditCard aria-hidden="true" className="mt-0.5 h-5 w-5 shrink-0 text-pink-200" />
+            <li key={card.id} className="flex items-start gap-2.5 rounded-2xl border border-white/10 bg-black/20 p-4">
+              <span aria-hidden="true" className="mt-2 flex shrink-0 items-center gap-1.5">
+                {getCardColors(card.name, categories).map(({ name, color }) => (
+                  <span
+                    key={color}
+                    title={name}
+                    className="h-2.5 w-2.5 rounded-full ring-1 ring-neutral-500/60"
+                    style={{ backgroundColor: color }}
+                  />
+                ))}
+              </span>
               <div className="min-w-0">
                 <p className="break-words font-semibold text-white">{card.name}</p>
                 <p className="mt-1 text-sm text-neutral-400">

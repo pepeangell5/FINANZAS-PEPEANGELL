@@ -1428,7 +1428,7 @@ export function FixedExpenseManager() {
           </div>
 
           {viewMode === "cutoffs" ? (
-            <CardCutoffs />
+            <CardCutoffs categories={categories} />
           ) : isLoading ? (
             <p className="rounded-xl border border-white/10 bg-black/25 px-4 py-3 text-sm text-neutral-300">
               Cargando pagos pendientes...
