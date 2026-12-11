@@ -1,33 +1,19 @@
-import { FormEvent, useEffect, useState } from "react";
+import { FormEvent, useState } from "react";
+import {
+  cardNameWithoutSuffix,
+  cutoffColumns,
+  normalizeCardName,
+  type CardCutoff,
+} from "@/lib/card-cutoffs";
 import { supabase } from "@/lib/supabase/client";
-
-type CardCutoff = {
-  id: string;
-  name: string;
-  cutoff_day: number;
-};
 
 type CategoryColor = {
   name: string;
   color: string;
 };
 
-const cutoffColumns = "id, name, cutoff_day";
 const fieldClass =
   "h-10 w-full rounded-lg border border-white/10 bg-black/35 px-3 text-sm text-white";
-
-function normalizeCardName(name: string) {
-  return name
-    .normalize("NFD")
-    .replace(/\p{M}/gu, "")
-    .toLowerCase()
-    .replace(/[^\p{L}\p{N}]+/gu, " ")
-    .trim();
-}
-
-function cardNameWithoutSuffix(name: string) {
-  return name.replace(/(?: (?:credito|debito|card|plan|fisica|virtual))+$/u, "");
-}
 
 function getCardColors(name: string, categories: CategoryColor[]) {
   const normalized = normalizeCardName(name);
@@ -47,38 +33,20 @@ function getCardColors(name: string, categories: CategoryColor[]) {
   return colors.size ? [...colors.values()] : [{ name, color: "#059669" }];
 }
 
-export function CardCutoffs({ categories }: { categories: CategoryColor[] }) {
-  const [cards, setCards] = useState<CardCutoff[] | null>(null);
-  const [loadError, setLoadError] = useState(false);
+type CardCutoffsProps = {
+  cards: CardCutoff[] | null;
+  categories: CategoryColor[];
+  loadError: boolean;
+  onRetry: () => void;
+  onSaved: (card: CardCutoff) => void;
+};
+
+export function CardCutoffs({ cards, categories, loadError, onRetry, onSaved }: CardCutoffsProps) {
   const [cardId, setCardId] = useState("");
   const [name, setName] = useState("");
   const [day, setDay] = useState("");
   const [isSaving, setIsSaving] = useState(false);
   const [notice, setNotice] = useState<{ text: string; error: boolean } | null>(null);
-
-  useEffect(() => {
-    let active = true;
-
-    async function loadCutoffs() {
-      const { data, error } = await supabase
-        .from("card_cutoffs")
-        .select(cutoffColumns);
-
-      if (!active) return;
-
-      if (error) {
-        setLoadError(true);
-        return;
-      }
-
-      setCards(data ?? []);
-    }
-
-    void loadCutoffs();
-    return () => {
-      active = false;
-    };
-  }, []);
 
   const cutoffs = [...(cards ?? [])].sort(
     (a, b) => a.cutoff_day - b.cutoff_day || a.name.localeCompare(b.name, "es-MX"),
@@ -119,10 +87,7 @@ export function CardCutoffs({ categories }: { categories: CategoryColor[] }) {
       return;
     }
 
-    setCards((current) => [
-      ...(current ?? []).filter((card) => card.id !== data.id),
-      data,
-    ]);
+    onSaved(data);
     setCardId(data.id);
     setName(data.name);
     setDay(String(data.cutoff_day));
@@ -139,9 +104,16 @@ export function CardCutoffs({ categories }: { categories: CategoryColor[] }) {
       </div>
 
       {loadError ? (
-        <p role="alert" className="text-sm text-red-100">
-          No se pudieron cargar los cortes. Vuelve a abrir la pestaña para reintentar.
-        </p>
+        <div className="flex flex-wrap items-center gap-3">
+          <p role="alert" className="text-sm text-red-100">No se pudieron cargar los cortes.</p>
+          <button
+            type="button"
+            className="rounded-lg border border-white/10 px-3 py-1.5 text-sm text-neutral-300"
+            onClick={onRetry}
+          >
+            Reintentar
+          </button>
+        </div>
       ) : cards === null ? (
         <p role="status" className="text-sm text-neutral-400">Cargando cortes de tarjetas…</p>
       ) : cutoffs.length === 0 ? (

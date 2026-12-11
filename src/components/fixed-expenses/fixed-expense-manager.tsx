@@ -26,6 +26,7 @@ import {
 } from "lucide-react";
 import { BrandedSectionHeading } from "@/components/app/branded-section-heading";
 import { CardCutoffs } from "@/components/fixed-expenses/card-cutoffs";
+import { cutoffColumns, findPaymentCutoff, type CardCutoff } from "@/lib/card-cutoffs";
 import {
   formatCurrency,
   formatDate,
@@ -239,12 +240,19 @@ function isMissingRecurringColumnsError(message: string) {
   );
 }
 
+async function fetchCardCutoffs(signal?: AbortSignal): Promise<CardCutoff[] | "error"> {
+  const request = supabase.from("card_cutoffs").select(cutoffColumns);
+  const { data, error } = await (signal ? request.abortSignal(signal) : request);
+  return error ? "error" : (data ?? []);
+}
+
 export function FixedExpenseManager() {
   const dueDateInputRef = useRef<HTMLInputElement>(null);
   const paidDateInputRef = useRef<HTMLInputElement>(null);
   const formSectionRef = useRef<HTMLElement>(null);
   const [payments, setPayments] = useState<FixedExpense[]>([]);
   const [categories, setCategories] = useState<Category[]>([]);
+  const [cardCutoffs, setCardCutoffs] = useState<CardCutoff[] | "error" | null>(null);
   const [paymentMethods, setPaymentMethods] = useState<PaymentMethod[]>([]);
   const [concept, setConcept] = useState("");
   const [amount, setAmount] = useState("");
@@ -272,6 +280,14 @@ export function FixedExpenseManager() {
   const categoryById = useMemo(() => {
     return new Map(categories.map((category) => [category.id, category]));
   }, [categories]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void fetchCardCutoffs(controller.signal).then((result) => {
+      if (!controller.signal.aborted) setCardCutoffs(result);
+    });
+    return () => controller.abort();
+  }, []);
 
   const defaultFixedCategoryId = useMemo(() => {
     return (
@@ -903,6 +919,9 @@ export function FixedExpenseManager() {
       ? (categoryById.get(payment.category_id) ?? null)
       : null;
     const paymentStatus = getPaymentStatus(payment, today);
+    const cutoff = payment.status === "pending" && Array.isArray(cardCutoffs)
+      ? findPaymentCutoff(cardCutoffs, payment.concept, category?.name)
+      : undefined;
 
     return (
       <div
@@ -930,6 +949,12 @@ export function FixedExpenseManager() {
               <span className="rounded-full border border-white/10 bg-white/[0.03] px-3 py-1">
                 Pago: {formatDate(payment.due_date)}
               </span>
+              {cutoff ? (
+                <span className="flex items-center gap-2 rounded-full border border-pink-300/40 bg-white/[0.03] px-3 py-1 text-pink-200">
+                  <CalendarDays aria-hidden="true" className="h-3.5 w-3.5" />
+                  <span>Corte: día {cutoff.cutoff_day} de cada mes</span>
+                </span>
+              ) : null}
               {category ? (
                 <span className="flex items-center gap-2 rounded-full border border-white/10 bg-white/[0.03] px-3 py-1">
                   <span
@@ -1428,7 +1453,19 @@ export function FixedExpenseManager() {
           </div>
 
           {viewMode === "cutoffs" ? (
-            <CardCutoffs categories={categories} />
+            <CardCutoffs
+              cards={cardCutoffs === "error" ? null : cardCutoffs}
+              categories={categories}
+              loadError={cardCutoffs === "error"}
+              onRetry={() => {
+                setCardCutoffs(null);
+                void fetchCardCutoffs().then(setCardCutoffs);
+              }}
+              onSaved={(saved) => setCardCutoffs((current) => [
+                ...(Array.isArray(current) ? current.filter((card) => card.id !== saved.id) : []),
+                saved,
+              ])}
+            />
           ) : isLoading ? (
             <p className="rounded-xl border border-white/10 bg-black/25 px-4 py-3 text-sm text-neutral-300">
               Cargando pagos pendientes...
