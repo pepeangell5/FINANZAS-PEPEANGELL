@@ -25,6 +25,7 @@ import {
   X,
 } from "lucide-react";
 import { BrandedSectionHeading } from "@/components/app/branded-section-heading";
+import { CardCutoffs } from "@/components/fixed-expenses/card-cutoffs";
 import {
   formatCurrency,
   formatDate,
@@ -69,7 +70,7 @@ type FixedExpenseRow = Omit<
   recurring_parent_id?: string | null;
 };
 
-type ViewMode = "all" | "pending" | "overdue" | "paid";
+type ViewMode = "all" | "pending" | "overdue" | "paid" | "cutoffs";
 
 type PendingConfirmation = {
   action: "delete" | "mark-paid" | "reopen";
@@ -102,6 +103,7 @@ const viewOptions: Array<{ label: string; value: ViewMode }> = [
   { label: "Pendientes", value: "pending" },
   { label: "Atrasados", value: "overdue" },
   { label: "Pagados", value: "paid" },
+  { label: "Cortes", value: "cutoffs" },
 ];
 
 function getViewOptionClass(value: ViewMode, isActive: boolean) {
@@ -357,6 +359,8 @@ export function FixedExpenseManager() {
     : formatMonthLabel(selectedMonth);
 
   const displayedPayments = useMemo(() => {
+    if (viewMode === "cutoffs") return [];
+
     const sorted = sortPayments(periodPayments, today);
 
     if (viewMode === "pending") {
@@ -1401,14 +1405,15 @@ export function FixedExpenseManager() {
             </div>
 
             <div>
-              <p className="mb-2 text-xs font-semibold uppercase text-neutral-500">
+              <p id="payment-view-label" className="mb-2 text-xs font-semibold uppercase text-neutral-500">
                 Estado
               </p>
-              <div className="flex flex-wrap gap-2">
+              <div role="group" aria-labelledby="payment-view-label" className="flex flex-wrap gap-2">
                 {viewOptions.map((option) => (
                   <button
                     key={option.value}
                     type="button"
+                    aria-pressed={viewMode === option.value}
                     onClick={() => setViewMode(option.value)}
                     className={`h-10 rounded-lg border px-3 text-sm font-medium transition ${getViewOptionClass(
                       option.value,
@@ -1422,7 +1427,9 @@ export function FixedExpenseManager() {
             </div>
           </div>
 
-          {isLoading ? (
+          {viewMode === "cutoffs" ? (
+            <CardCutoffs />
+          ) : isLoading ? (
             <p className="rounded-xl border border-white/10 bg-black/25 px-4 py-3 text-sm text-neutral-300">
               Cargando pagos pendientes...
             </p>

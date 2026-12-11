@@ -57,6 +57,11 @@ const backupTables: BackupTable[] = [
     orderBy: "created_at",
   },
   {
+    columns: ["id", "user_id", "name", "cutoff_day"],
+    name: "card_cutoffs",
+    orderBy: "cutoff_day",
+  },
+  {
     columns: [
       "id",
       "user_id",
