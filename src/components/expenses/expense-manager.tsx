@@ -437,7 +437,7 @@ export function ExpenseManager() {
         });
 
     if (error) {
-      setMessage("No se pudo guardar el gasto.");
+      setMessage(error.code === "PFP04" ? error.message : "No se pudo guardar el gasto.");
       setIsSaving(false);
       return;
     }
@@ -465,7 +465,11 @@ export function ExpenseManager() {
       .eq("id", expense.id);
 
     if (error) {
-      setMessage("No se pudo eliminar el gasto.");
+      setMessage(
+        error.code === "PFP03"
+          ? error.message
+          : "No se pudo eliminar el gasto.",
+      );
       return;
     }
 

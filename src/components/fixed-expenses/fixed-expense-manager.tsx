@@ -30,7 +30,6 @@ import { cutoffColumns, findPaymentCutoff, type CardCutoff } from "@/lib/card-cu
 import {
   formatCurrency,
   formatDate,
-  formatDateInput,
   getTodayDateInput,
 } from "@/lib/format";
 import { parseMoneyInput } from "@/lib/money";
@@ -58,17 +57,19 @@ type FixedExpense = {
   is_recurring: boolean;
   note: string | null;
   paid_at: string | null;
+  partial_parent_id: string | null;
   recurring_parent_id: string | null;
   status: "pending" | "paid";
 };
 
 type FixedExpenseRow = Omit<
   FixedExpense,
-  "amount" | "is_recurring" | "recurring_parent_id"
+  "amount" | "is_recurring" | "recurring_parent_id" | "partial_parent_id"
 > & {
   amount: number | string;
   is_recurring?: boolean | null;
   recurring_parent_id?: string | null;
+  partial_parent_id?: string | null;
 };
 
 type ViewMode = "all" | "pending" | "overdue" | "paid" | "cutoffs";
@@ -85,6 +86,7 @@ const basePaymentSelect =
   "id, category_id, concept, amount, due_date, expense_id, note, paid_at, status";
 
 const recurringPaymentSelect = `${basePaymentSelect}, is_recurring, recurring_parent_id`;
+const paymentsWithPartialsSelect = `${recurringPaymentSelect}, partial_parent_id`;
 
 const paymentConcepts = [
   "Renta",
@@ -219,20 +221,6 @@ function buildGeneratedExpenseNote(note: string | null) {
   return cleanNote ? `${cleanNote} | ${suffix}` : suffix;
 }
 
-function getNextMonthlyDueDate(value: string) {
-  const [year, month, day] = value.split("-").map(Number);
-  const nextMonth = new Date(year, month, 1);
-  const lastDay = new Date(
-    nextMonth.getFullYear(),
-    nextMonth.getMonth() + 1,
-    0,
-  ).getDate();
-
-  nextMonth.setDate(Math.min(day, lastDay));
-
-  return formatDateInput(nextMonth);
-}
-
 function isMissingRecurringColumnsError(message: string) {
   return (
     message.includes("is_recurring") ||
@@ -258,6 +246,7 @@ export function FixedExpenseManager() {
   const [amount, setAmount] = useState("");
   const [categoryId, setCategoryId] = useState("");
   const [dueDate, setDueDate] = useState(getTodayDateInput());
+  const [paidAmount, setPaidAmount] = useState("");
   const [paidDate, setPaidDate] = useState(getTodayDateInput());
   const [paidPaymentMethodId, setPaidPaymentMethodId] = useState("");
   const [isRecurring, setIsRecurring] = useState(false);
@@ -267,19 +256,36 @@ export function FixedExpenseManager() {
     getTodayDateInput().slice(0, 7),
   );
   const [showAllMonths, setShowAllMonths] = useState(false);
-  const [editingPaymentId, setEditingPaymentId] = useState<string | null>(null);
+  const [editingPayment, setEditingPayment] = useState<FixedExpense | null>(null);
   const [confirmation, setConfirmation] = useState<PendingConfirmation>(null);
   const [confirmationError, setConfirmationError] = useState("");
+  const [isPostingPayment, setIsPostingPayment] = useState(false);
   const [isFormOpen, setIsFormOpen] = useState(false);
   const [message, setMessage] = useState("");
   const [hasRecurringColumns, setHasRecurringColumns] = useState(true);
   const [isLoading, setIsLoading] = useState(true);
   const [isSaving, setIsSaving] = useState(false);
   const today = getTodayDateInput();
+  const editingPaymentId = editingPayment?.id ?? null;
+  const enteredPaymentAmount = parseMoneyInput(paidAmount);
+  const confirmationBalance = confirmation?.payment.amount ?? 0;
+  const isPartialAmount = enteredPaymentAmount > 0 && enteredPaymentAmount < confirmationBalance;
 
   const categoryById = useMemo(() => {
     return new Map(categories.map((category) => [category.id, category]));
   }, [categories]);
+
+  const partialTotals = useMemo(() => {
+    const totals = new Map<string, number>();
+
+    for (const payment of payments) {
+      if (!payment.partial_parent_id) continue;
+      const current = totals.get(payment.partial_parent_id) ?? 0;
+      totals.set(payment.partial_parent_id, current + payment.amount);
+    }
+
+    return totals;
+  }, [payments]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -399,14 +405,18 @@ export function FixedExpenseManager() {
   }, [periodPayments, today, viewMode]);
 
   const fetchData = useCallback(async () => {
-    const [paymentsResult, categoriesResult, paymentMethodsResult] = await Promise.all([
+    const [initialPaymentsResult, categoriesResult, paymentMethodsResult] = await Promise.all([
       supabase
         .from("fixed_expenses")
-        .select(recurringPaymentSelect)
+        .select(paymentsWithPartialsSelect)
         .order("due_date", { ascending: true }),
       supabase.from("categories").select("id, name, color").order("name"),
       supabase.from("payment_methods").select("id, name").order("name"),
     ]);
+
+    const paymentsResult = initialPaymentsResult.error?.message.includes("partial_parent_id")
+      ? await supabase.from("fixed_expenses").select(recurringPaymentSelect).order("due_date")
+      : initialPaymentsResult;
 
     if (
       paymentsResult.error &&
@@ -447,6 +457,7 @@ export function FixedExpenseManager() {
           amount: Number(payment.amount),
           is_recurring: Boolean(payment.is_recurring),
           recurring_parent_id: payment.recurring_parent_id ?? null,
+          partial_parent_id: payment.partial_parent_id ?? null,
         })),
       );
       setCategories(categoriesData);
@@ -584,11 +595,15 @@ export function FixedExpenseManager() {
         }
       : paymentPayload;
 
-    const { error } = editingPaymentId
+    const { data: updatedPayment, error } = editingPayment
       ? await supabase
           .from("fixed_expenses")
           .update(recurringPaymentPayload)
-          .eq("id", editingPaymentId)
+          .eq("id", editingPayment.id)
+          .eq("amount", editingPayment.amount)
+          .eq("status", editingPayment.status)
+          .select("id")
+          .maybeSingle()
       : await supabase.from("fixed_expenses").insert({
           ...recurringPaymentPayload,
           status: "pending",
@@ -601,11 +616,15 @@ export function FixedExpenseManager() {
       return;
     }
 
-    const currentPayment = payments.find(
-      (payment) => payment.id === editingPaymentId,
-    );
+    if (editingPayment && !updatedPayment) {
+      setIsSaving(false);
+      cancelEdit();
+      await loadData();
+      setMessage("El pendiente cambió mientras lo editabas. Abre el registro actualizado.");
+      return;
+    }
 
-    if (currentPayment?.expense_id) {
+    if (editingPayment?.expense_id) {
       const { error: expenseError } = await supabase
         .from("expenses")
         .update({
@@ -614,7 +633,7 @@ export function FixedExpenseManager() {
           concept: cleanConcept,
           note: buildGeneratedExpenseNote(cleanNote),
         })
-        .eq("id", currentPayment.expense_id);
+        .eq("id", editingPayment.expense_id);
 
       if (expenseError) {
         setMessage(
@@ -639,7 +658,7 @@ export function FixedExpenseManager() {
 
   function handleEdit(payment: FixedExpense) {
     setIsFormOpen(true);
-    setEditingPaymentId(payment.id);
+    setEditingPayment(payment);
     setConcept(payment.concept);
     setAmount(String(payment.amount));
     setCategoryId(payment.category_id ?? "");
@@ -656,7 +675,7 @@ export function FixedExpenseManager() {
   }
 
   function cancelEdit() {
-    setEditingPaymentId(null);
+    setEditingPayment(null);
     setConcept("");
     setAmount("");
     setCategoryId(defaultFixedCategoryId);
@@ -682,6 +701,7 @@ export function FixedExpenseManager() {
 
   function requestPaidChange(payment: FixedExpense) {
     setConfirmationError("");
+    setPaidAmount(String(payment.amount));
     setPaidDate(getTodayDateInput());
     setPaidPaymentMethodId(paymentMethods[0]?.id ?? "");
     setConfirmation({
@@ -693,11 +713,30 @@ export function FixedExpenseManager() {
   function closeConfirmation() {
     setConfirmation(null);
     setConfirmationError("");
+    setPaidAmount("");
     setPaidDate(getTodayDateInput());
     setPaidPaymentMethodId(paymentMethods[0]?.id ?? "");
   }
 
   async function deletePayment(payment: FixedExpense) {
+    if (partialTotals.has(payment.id)) {
+      setMessage("Para eliminar este pendiente, deshaz primero sus abonos.");
+      return;
+    }
+
+    if (payment.partial_parent_id) {
+      const { error } = await supabase.from("fixed_expenses").delete().eq("id", payment.id);
+
+      if (error) {
+        setMessage(error.code === "PFP03" ? error.message : "No se pudo deshacer el abono.");
+        return;
+      }
+
+      await loadData();
+      setMessage("Abono retirado y saldo pendiente actualizado.");
+      return;
+    }
+
     if (payment.expense_id) {
       const { error: deleteExpenseError } = await supabase
         .from("expenses")
@@ -729,7 +768,7 @@ export function FixedExpenseManager() {
   }
 
   async function handleConfirmedAction() {
-    if (!confirmation) {
+    if (!confirmation || isPostingPayment) {
       return;
     }
 
@@ -757,112 +796,49 @@ export function FixedExpenseManager() {
         return;
       }
 
-      closeConfirmation();
-      await togglePaid(payment, paidDate, paidPaymentMethodId);
+      if (!Number.isFinite(enteredPaymentAmount) || enteredPaymentAmount <= 0 || enteredPaymentAmount > payment.amount) {
+        setConfirmationError("Escribe un importe mayor a cero y hasta el saldo pendiente.");
+        return;
+      }
+
+      setIsPostingPayment(true);
+      setConfirmationError("");
+      const { data, error } = await supabase.rpc("register_pending_payment", {
+        p_payment_id: payment.id,
+        p_amount: enteredPaymentAmount,
+        p_expected_balance: payment.amount,
+        p_paid_date: paidDate,
+        p_payment_method_id: paidPaymentMethodId,
+      });
+
+      if (error?.code === "PFP01") {
+        closeConfirmation();
+        await loadData();
+        setMessage("El saldo cambió. Revisa el importe actualizado y vuelve a registrar el pago.");
+      } else if (error) {
+        setConfirmationError(
+          error.code === "PFP02" ? error.message : "No se pudo registrar el pago. Intenta de nuevo.",
+        );
+      } else {
+        closeConfirmation();
+        await loadData();
+        setMessage(
+          data === "partial"
+            ? "Abono registrado como gasto y descontado del saldo pendiente."
+            : data === "paid_recurring"
+              ? "Pago liquidado y siguiente mes preparado."
+              : "Pago liquidado y registrado en gastos.",
+        );
+      }
+      setIsPostingPayment(false);
       return;
     }
 
     closeConfirmation();
-    await togglePaid(payment);
+    await reopenPayment(payment);
   }
 
-  async function togglePaid(
-    payment: FixedExpense,
-    selectedPaidDate = today,
-    selectedPaymentMethodId: string | null = null,
-  ) {
-    const nextStatus = payment.status === "paid" ? "pending" : "paid";
-
-    if (nextStatus === "paid") {
-      const { data: sessionData } = await supabase.auth.getSession();
-      const userId = sessionData.session?.user.id;
-
-      if (!userId) {
-        setMessage("No se pudo validar la sesión actual.");
-        return;
-      }
-
-      const { data: expenseData, error: expenseError } = await supabase
-        .from("expenses")
-        .insert({
-          amount: payment.amount,
-          category_id: payment.category_id,
-          concept: payment.concept,
-          expense_date: selectedPaidDate,
-          note: buildGeneratedExpenseNote(payment.note),
-          payment_method_id: selectedPaymentMethodId,
-          user_id: userId,
-        })
-        .select("id")
-        .single();
-
-      if (expenseError || !expenseData?.id) {
-        setMessage("No se pudo registrar este pago como gasto.");
-        return;
-      }
-
-      const { error } = await supabase
-        .from("fixed_expenses")
-        .update({
-          expense_id: expenseData.id,
-          paid_at: selectedPaidDate,
-          status: "paid",
-        })
-        .eq("id", payment.id);
-
-      if (error) {
-        await supabase.from("expenses").delete().eq("id", expenseData.id);
-        setMessage("No se pudo actualizar el estado del pago.");
-        return;
-      }
-
-      let nextPaymentCreated = false;
-
-      if (payment.is_recurring && hasRecurringColumns) {
-        const nextDueDate = getNextMonthlyDueDate(payment.due_date);
-        const { data: existingNextPayment } = await supabase
-          .from("fixed_expenses")
-          .select("id")
-          .eq("recurring_parent_id", payment.id)
-          .eq("status", "pending")
-          .maybeSingle();
-
-        if (!existingNextPayment?.id) {
-          const { error: recurringError } = await supabase
-            .from("fixed_expenses")
-            .insert({
-              amount: payment.amount,
-              category_id: payment.category_id,
-              concept: payment.concept,
-              due_date: nextDueDate,
-              is_recurring: true,
-              note: payment.note,
-              recurring_parent_id: payment.id,
-              status: "pending",
-              user_id: userId,
-            });
-
-          if (recurringError) {
-            setMessage(
-              "El pago se marcó como pagado, pero no se pudo preparar el siguiente mes.",
-            );
-            await loadData();
-            return;
-          }
-
-          nextPaymentCreated = true;
-        }
-      }
-
-      await loadData();
-      setMessage(
-        nextPaymentCreated
-          ? "Pago marcado como pagado y siguiente mes preparado."
-          : "Pago marcado como pagado y registrado en gastos.",
-      );
-      return;
-    }
-
+  async function reopenPayment(payment: FixedExpense) {
     if (payment.is_recurring && hasRecurringColumns) {
       const { error: childDeleteError } = await supabase
         .from("fixed_expenses")
@@ -919,6 +895,7 @@ export function FixedExpenseManager() {
       ? (categoryById.get(payment.category_id) ?? null)
       : null;
     const paymentStatus = getPaymentStatus(payment, today);
+    const amountAlreadyPaid = partialTotals.get(payment.id);
     const cutoff = payment.status === "pending" && Array.isArray(cardCutoffs)
       ? findPaymentCutoff(cardCutoffs, payment.concept, category?.name)
       : undefined;
@@ -941,7 +918,7 @@ export function FixedExpenseManager() {
               <span
                 className={`rounded-full border px-3 py-1 text-xs font-semibold ${paymentStatus.className}`}
               >
-                {paymentStatus.label}
+                {payment.partial_parent_id ? "Abono" : paymentStatus.label}
               </span>
             </div>
 
@@ -983,13 +960,20 @@ export function FixedExpenseManager() {
           </div>
 
           <div className="flex flex-col gap-3 lg:items-end">
-            <p className="text-2xl font-bold text-white">
-              {formatCurrency(payment.amount)}
-            </p>
+            <div className="lg:text-right">
+              <p className="text-2xl font-bold text-white">
+                {formatCurrency(payment.amount)}
+              </p>
+              {payment.status === "pending" && amountAlreadyPaid ? (
+                <p className="mt-1 text-xs text-neutral-400">
+                  Saldo pendiente · {formatCurrency(amountAlreadyPaid)} abonados
+                </p>
+              ) : null}
+            </div>
             <div className="flex flex-wrap gap-2">
               <button
                 type="button"
-                onClick={() => requestPaidChange(payment)}
+                onClick={() => payment.partial_parent_id ? requestDelete(payment) : requestPaidChange(payment)}
                 className={`flex h-9 items-center justify-center gap-2 rounded-lg border px-3 text-sm font-semibold transition ${
                   payment.status === "paid"
                     ? "border-white/10 text-neutral-300 hover:bg-white/[0.04]"
@@ -997,24 +981,30 @@ export function FixedExpenseManager() {
                 }`}
               >
                 <Check className="h-4 w-4" />
-                {payment.status === "paid" ? "Reabrir" : "Marcar pagado"}
+                {payment.partial_parent_id
+                  ? "Deshacer abono"
+                  : payment.status === "paid" ? "Reabrir" : "Registrar pago"}
               </button>
-              <button
-                type="button"
-                onClick={() => handleEdit(payment)}
-                className="flex h-9 w-9 items-center justify-center rounded-lg border border-white/10 text-neutral-400 transition hover:border-emerald-300/40 hover:bg-emerald-300/10 hover:text-emerald-200"
-                aria-label={`Editar pago ${payment.concept}`}
-              >
-                <Pencil className="h-4 w-4" />
-              </button>
-              <button
-                type="button"
-                onClick={() => requestDelete(payment)}
-                className="flex h-9 w-9 items-center justify-center rounded-lg border border-white/10 text-neutral-400 transition hover:border-red-300/40 hover:bg-red-300/10 hover:text-red-200"
-                aria-label={`Eliminar pago ${payment.concept}`}
-              >
-                <Trash2 className="h-4 w-4" />
-              </button>
+              {!payment.partial_parent_id ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => handleEdit(payment)}
+                    className="flex h-9 w-9 items-center justify-center rounded-lg border border-white/10 text-neutral-400 transition hover:border-emerald-300/40 hover:bg-emerald-300/10 hover:text-emerald-200"
+                    aria-label={`Editar pago ${payment.concept}`}
+                  >
+                    <Pencil className="h-4 w-4" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => requestDelete(payment)}
+                    className="flex h-9 w-9 items-center justify-center rounded-lg border border-white/10 text-neutral-400 transition hover:border-red-300/40 hover:bg-red-300/10 hover:text-red-200"
+                    aria-label={`Eliminar pago ${payment.concept}`}
+                  >
+                    <Trash2 className="h-4 w-4" />
+                  </button>
+                </>
+              ) : null}
             </div>
           </div>
         </div>
@@ -1080,7 +1070,7 @@ export function FixedExpenseManager() {
 
             <label className="block">
               <span className="text-sm font-medium text-neutral-300">
-                Monto
+                {editingPaymentId && partialTotals.has(editingPaymentId) ? "Saldo pendiente" : "Monto"}
               </span>
               <input
                 type="text"
@@ -1251,7 +1241,7 @@ export function FixedExpenseManager() {
               {formatCurrency(summary.paidTotal)}
             </p>
             <p className="mt-1 text-sm text-neutral-500">
-              {summary.paid} pagos cubiertos
+              {summary.paid} movimientos pagados
             </p>
             <p className="mt-3 text-xs font-semibold text-emerald-100">
               Ver pagados
@@ -1423,7 +1413,7 @@ export function FixedExpenseManager() {
                     {formatCurrency(periodSummary.paidTotal)}
                   </span>
                   <span className="mt-1 block text-xs text-neutral-500">
-                    {periodSummary.paid} cubiertos
+                    {periodSummary.paid} registrados
                   </span>
                 </button>
               </div>
@@ -1502,29 +1492,37 @@ export function FixedExpenseManager() {
 
       {confirmation ? (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 px-4 py-6 backdrop-blur-sm">
-          <div className="w-full max-w-md rounded-2xl border border-white/10 bg-neutral-950 p-5 shadow-2xl shadow-black/60">
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="payment-confirmation-title"
+            className="max-h-full w-full max-w-md overflow-y-auto rounded-2xl border border-white/10 bg-neutral-950 p-5 shadow-2xl shadow-black/60"
+          >
             <div className="flex items-start justify-between gap-4">
               <div>
-                <p className="text-lg font-semibold text-white">
+                <p id="payment-confirmation-title" className="text-lg font-semibold text-white">
                   {confirmation.action === "delete"
-                    ? "Confirmar eliminación"
+                    ? confirmation.payment.partial_parent_id ? "Deshacer abono" : "Confirmar eliminación"
                     : confirmation.action === "reopen"
                       ? "Confirmar reapertura"
-                      : "Confirmar pago"}
+                      : "Registrar pago"}
                 </p>
                 <p className="mt-2 text-sm leading-6 text-neutral-400">
                   {confirmation.action === "delete"
-                    ? confirmation.payment.expense_id
+                    ? confirmation.payment.partial_parent_id
+                      ? "El importe volverá al saldo pendiente y se retirará el gasto ligado."
+                      : confirmation.payment.expense_id
                       ? "Este pago ya fue cubierto. Al eliminarlo también se eliminará el gasto ligado."
                       : "Este pago pendiente se eliminará de la lista."
                     : confirmation.action === "reopen"
                       ? "Este pago volverá a quedar pendiente y se retirará el gasto ligado."
-                      : "Este pago se marcará como pagado y se registrará como gasto en la fecha que selecciones."}
+                      : "Puedes abonar una parte o liquidar el saldo."}
                 </p>
               </div>
               <button
                 type="button"
                 onClick={closeConfirmation}
+                disabled={isPostingPayment}
                 className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-white/10 text-neutral-400 transition hover:bg-white/[0.04] hover:text-white"
                 aria-label="Cerrar confirmación"
               >
@@ -1544,6 +1542,25 @@ export function FixedExpenseManager() {
 
             {confirmation.action === "mark-paid" ? (
               <div className="mt-5 block">
+                <label className="mb-4 block">
+                  <span className="text-sm font-medium text-neutral-300">Importe a pagar</span>
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    value={paidAmount}
+                    onChange={(event) => {
+                      setPaidAmount(event.target.value);
+                      setConfirmationError("");
+                    }}
+                    className={`${inputClass} mt-2`}
+                    disabled={isPostingPayment}
+                  />
+                  {isPartialAmount ? (
+                    <span className="mt-2 block text-sm text-neutral-400" aria-live="polite">
+                      Quedarán {formatCurrency(confirmationBalance - enteredPaymentAmount)} pendientes.
+                    </span>
+                  ) : null}
+                </label>
                 <span className="text-sm font-medium text-neutral-300">
                   Fecha real de pago
                 </span>
@@ -1551,8 +1568,10 @@ export function FixedExpenseManager() {
                   <input
                     ref={paidDateInputRef}
                     type="date"
+                    aria-label="Fecha real de pago"
                     value={paidDate}
                     max={today}
+                    disabled={isPostingPayment}
                     onChange={(event) => {
                       setPaidDate(event.target.value);
                       setConfirmationError("");
@@ -1561,6 +1580,7 @@ export function FixedExpenseManager() {
                   />
                   <button
                     type="button"
+                    disabled={isPostingPayment}
                     onClick={() => paidDateInputRef.current?.showPicker?.()}
                     className="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg border border-white/10 bg-black/35 text-neutral-300 transition hover:border-emerald-300/60 hover:text-emerald-200"
                     aria-label="Abrir calendario de fecha real de pago"
@@ -1574,6 +1594,7 @@ export function FixedExpenseManager() {
                   </span>
                   <select
                     value={paidPaymentMethodId}
+                    disabled={isPostingPayment}
                     onChange={(event) => {
                       setPaidPaymentMethodId(event.target.value);
                       setConfirmationError("");
@@ -1589,7 +1610,7 @@ export function FixedExpenseManager() {
                   </select>
                 </label>
                 {confirmationError ? (
-                  <span className="mt-2 block text-sm text-red-200">
+                  <span role="alert" className="mt-2 block text-sm text-red-200">
                     {confirmationError}
                   </span>
                 ) : (
@@ -1604,6 +1625,7 @@ export function FixedExpenseManager() {
               <button
                 type="button"
                 onClick={closeConfirmation}
+                disabled={isPostingPayment}
                 className="flex h-11 flex-1 items-center justify-center rounded-lg border border-white/10 px-4 text-sm font-semibold text-neutral-200 transition hover:border-white/20 hover:bg-white/[0.04]"
               >
                 Cancelar
@@ -1611,17 +1633,20 @@ export function FixedExpenseManager() {
               <button
                 type="button"
                 onClick={handleConfirmedAction}
-                className={`flex h-11 flex-1 items-center justify-center rounded-lg px-4 text-sm font-bold transition hover:-translate-y-0.5 ${
+                disabled={isPostingPayment}
+                className={`flex h-11 flex-1 items-center justify-center rounded-lg px-4 text-sm font-bold transition hover:-translate-y-0.5 disabled:opacity-60 ${
                   confirmation.action === "delete"
                     ? "bg-red-300 text-red-950 hover:bg-red-200"
                     : "bg-emerald-300 text-neutral-950 hover:bg-emerald-200"
                 }`}
               >
-                {confirmation.action === "delete"
-                  ? "Sí, eliminar"
-                  : confirmation.action === "reopen"
-                    ? "Sí, reabrir"
-                    : "Sí, marcar pagado"}
+                {isPostingPayment
+                  ? "Guardando…"
+                  : confirmation.action === "delete"
+                    ? confirmation.payment.partial_parent_id ? "Sí, deshacer abono" : "Sí, eliminar"
+                    : confirmation.action === "reopen"
+                      ? "Sí, reabrir"
+                      : isPartialAmount ? "Registrar abono" : "Liquidar saldo"}
               </button>
             </div>
           </div>

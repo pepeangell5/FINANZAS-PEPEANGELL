@@ -107,6 +107,7 @@ const backupTables: BackupTable[] = [
       "expense_id",
       "is_recurring",
       "recurring_parent_id",
+      "partial_parent_id",
       "created_at",
       "updated_at",
     ],
